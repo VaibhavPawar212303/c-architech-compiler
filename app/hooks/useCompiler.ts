@@ -3,6 +3,8 @@
 import { useState, useRef, useCallback, useEffect } from 'react';
 import { StackFrame, HeapObject, LoopState } from '../types/memory';
 
+type ReturnEntry = { line: number; swallowed: number; targetVar?: string; funcLine?: number };
+
 interface Snapshot {
   stack: StackFrame[];
   heap: HeapObject[];
@@ -11,13 +13,89 @@ interface Snapshot {
   history: string[];
   loopStack: LoopState[];
   structDefs: Record<string, any>;
-  returnStack: { line: number; swallowed: number; targetVar?: string }[];
+  returnStack: ReturnEntry[];
   swallowedLines: number;
   errors: { line: number; message: string }[];
   finished: boolean;
+  pendingElseIf: number | null;
 }
 
 const MAX_SNAPSHOTS = 500;
+
+// ---- source helpers (pure: they only read the program text) ----------------
+
+/** The code part of a line: comments removed. */
+const codeOf = (text: string) => text.split('//')[0].split('/*')[0];
+
+/** Position of the `}` that closes the first `{` found at or after (line, col). Strings and comments are ignored. */
+function matchClose(lines: string[], line: number, col = 0): { line: number; col: number } | null {
+  let depth = 0, opened = false;
+  for (let i = line; i < lines.length; i++) {
+    const text = codeOf(lines[i]);
+    let inStr: string | null = null;
+    for (let c = i === line ? col : 0; c < text.length; c++) {
+      const ch = text[c];
+      if (inStr) { if (ch === '\\') c++; else if (ch === inStr) inStr = null; continue; }
+      if (ch === '"' || ch === "'") { inStr = ch; continue; }
+      if (ch === '{') { depth++; opened = true; }
+      else if (ch === '}' && opened) { depth--; if (depth === 0) return { line: i, col: c }; }
+    }
+  }
+  return null;
+}
+
+/** Line of the `{` matched by the first `}` on `line`. */
+function findOpener(lines: string[], line: number): number {
+  const first = codeOf(lines[line]).indexOf('}');
+  if (first === -1) return -1;
+  let depth = 0;
+  for (let i = line; i >= 0; i--) {
+    const text = codeOf(lines[i]);
+    for (let c = i === line ? first : text.length - 1; c >= 0; c--) {
+      if (text[c] === '}') depth++;
+      else if (text[c] === '{') { depth--; if (depth === 0) return i; }
+    }
+  }
+  return -1;
+}
+
+const FUNC_HEADER = /^(?:static\s+|unsigned\s+|const\s+)*(int|void|char|float|double|long|short|struct\s+\w+)\s*\**\s*(\w+)\s*\(([^;]*)\)\s*\{?\s*$/;
+
+/** The function name if this line is a function definition header (not main's caller, not a prototype). */
+function functionNameOf(text: string): string | null {
+  const t = codeOf(text).trim();
+  if (/^(if|for|while|switch|return|else)\b/.test(t)) return null;
+  const m = t.match(FUNC_HEADER);
+  return m ? m[2] : null;
+}
+
+/** Line of a function's header: the line itself, or the line before when `{` sits on its own line. */
+function headerLineOf(lines: string[], openerLine: number): number {
+  if (openerLine < 0) return -1;
+  if (functionNameOf(lines[openerLine])) return openerLine;
+  if (codeOf(lines[openerLine]).trim() === '{' && openerLine > 0 && functionNameOf(lines[openerLine - 1])) return openerLine - 1;
+  return -1;
+}
+
+/** Split on commas that are not inside (), [] or {} or quotes. */
+function splitTopLevel(s: string, sep = ','): string[] {
+  const out: string[] = []; let cur = '', depth = 0, inStr: string | null = null;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (inStr) { cur += ch; if (ch === '\\') { cur += s[++i] ?? ''; } else if (ch === inStr) inStr = null; continue; }
+    if (ch === '"' || ch === "'") { inStr = ch; cur += ch; continue; }
+    if ('([{'.includes(ch)) depth++;
+    if (')]}'.includes(ch)) depth--;
+    if (ch === sep && depth === 0) { out.push(cur.trim()); cur = ''; continue; }
+    cur += ch;
+  }
+  if (cur.trim()) out.push(cur.trim());
+  return out;
+}
+
+/** Build the flattened array value `{[0]: 5, [1]: 2}` used by the visualiser. */
+const arrayValue = (vals: string[]) => '{' + vals.map((v, k) => `[${k}]: ${v}`).join(', ') + '}';
+const arrayLength = (value: string) => (value.match(/\[\d+\]:/g) || []).length;
 
 export function useCompiler(initialCode: string) {
   const [stack, setStack] = useState<StackFrame[]>([]);
@@ -34,7 +112,10 @@ export function useCompiler(initialCode: string) {
   
   const [loopStack, setLoopStack] = useState<LoopState[]>([]);
   const [structDefs, setStructDefs] = useState<Record<string, {name: string, type: string}[]>>({});
-  const [returnStack, setReturnStack] = useState<{line: number, swallowed: number, targetVar?: string}[]>([]);
+  const [returnStack, setReturnStack] = useState<ReturnEntry[]>([]);
+  // Line of an `else if` that the previous step jumped to because the `if` above it was false:
+  // that line is then evaluated as an `if` instead of being skipped.
+  const [pendingElseIf, setPendingElseIf] = useState<number | null>(null);
   const [swallowedLines, setSwallowedLines] = useState(1);
   const [errors, setErrors] = useState<{ line: number, message: string }[]>([]);
   // Time travel: `past` holds the states before the current one, `future` the states after it
@@ -96,6 +177,7 @@ export function useCompiler(initialCode: string) {
     setLoopStack([]);
     setStructDefs({});
     setFinished(false);
+    setPendingElseIf(null);
     setPast([]);
     setFuture([]);
     
@@ -353,9 +435,26 @@ export function useCompiler(initialCode: string) {
         return globals.find(g => g.name === name) || null;
     };
 
+    // sizeof: base types, whole arrays (4 bytes per element) and single elements / plain variables.
+    const TYPE_SIZES: Record<string, number> = { char: 1, int: 4, float: 4, long: 8, double: 8 };
+    finalExpr = finalExpr.replace(/\bsizeof\s*\(\s*(char|int|float|long|double)\s*\)/g, (_m, t) => String(TYPE_SIZES[t]));
+    finalExpr = finalExpr.replace(/\bsizeof\s*(\()?\s*([a-zA-Z_]\w*)\s*(\[[^\]]*\])?\s*(\))?/g, (m, open, name, idx, close) => {
+      if (Boolean(open) !== Boolean(close)) return m;
+      const v = findVariable(name);
+      if (!v) return m;
+      if (v.type === 'array' && !idx) return String(arrayLength(v.value) * 4);
+      return String(v.type === 'pointer' ? 8 : 4);
+    });
+
+    // Character literals are numbers in C: 'A' is 65. (Escapes: '\n', '\t', '\0', '\\', '\''.)
+    const ESCAPES: Record<string, number> = { n: 10, t: 9, r: 13, '0': 0, '\\': 92, "'": 39, '"': 34 };
+    const charCodes = (s: string) => s.replace(/'(\\.|[^\\'])'/g, (_m, ch: string) =>
+      String(ch.length === 2 ? (ESCAPES[ch[1]] ?? ch.charCodeAt(1)) : ch.charCodeAt(0)));
+
     let iterations = 0;
     while (iterations < 100) {
       iterations++;
+      finalExpr = charCodes(finalExpr);
       const derefAddrMatch = finalExpr.match(/\*(\(0x[0-9A-Fa-f]+\)|0x[0-9A-Fa-f]+)/);
       if (derefAddrMatch) {
          const fullDeref = derefAddrMatch[0];
@@ -495,21 +594,126 @@ export function useCompiler(initialCode: string) {
         i++;
       }
       setSwallowedLines(swallowed);
-      const line = statement.startsWith('for') ? statement : statement.split(';')[0].trim();
+      let line = statement.startsWith('for') ? statement : statement.split(';')[0].trim();
     const remainingInLine = statement.startsWith('for') ? "" : statement.split(';').slice(1).join(';').trim();
-      
+
       if (currentLine >= 0 && lines[currentLine].includes('main(') && stack.length === 0) { pushFrame('main'); setCurrentLine(prev => prev + 1); return; }
-      
+
+      // ---- helpers that act on the current state ---------------------------
+      const truthy = (r: string) => r !== '0' && r !== 'false' && r !== '' && r !== 'null' && r !== 'undefined';
+      const findVar = (name: string) => {
+        const top = stack[stack.length - 1];
+        return top?.variables.find(v => v.name === name) || globals.find(g => g.name === name) || null;
+      };
+      /** Store a value: `a[i] = v` updates one element of an array, anything else goes through updateOrAddVariable. */
+      const assignTo = (target: string, value: string) => {
+        const am = target.match(/^(\w+)\s*\[(.+)\]$/);
+        const arr = am ? findVar(am[1]) : null;
+        if (am && arr && arr.type === 'array') {
+          const idx = evaluateExpression(am[2]);
+          const re = new RegExp(`\\[${idx}\\]:\\s*[^,}]+`);
+          const next = re.test(arr.value)
+            ? arr.value.replace(re, `[${idx}]: ${value}`)
+            : arr.value === '{}' ? `{[${idx}]: ${value}}` : arr.value.replace(/\}$/, `, [${idx}]: ${value}}`);
+          updateOrAddVariable(am[1], next, 'array');
+          return;
+        }
+        updateOrAddVariable(target, value);
+      };
+      /** Run a small statement: `int i = 0`, `x = e`, `x++`, `++x`, `x--`, `x += e` (and -=, *=, /=, %=). */
+      const execSimple = (stmt: string) => {
+        const s = stmt.trim().replace(/;$/, '').trim();
+        if (!s) return;
+        let m = s.match(/^(?:unsigned\s+)?(?:int|long|short|char|float|double)\s+(\w+)\s*=\s*(.+)$/);
+        if (m) { updateOrAddVariable(m[1], evaluateExpression(m[2])); return; }
+        m = s.match(/^(\+\+|--)\s*([\w.\[\]]+)$/);
+        if (m) { assignTo(m[2], evaluateExpression(`(${m[2]}) ${m[1][0]} 1`)); return; }
+        m = s.match(/^([\w.\[\]]+)\s*(\+\+|--)$/);
+        if (m) { assignTo(m[1], evaluateExpression(`(${m[1]}) ${m[2][0]} 1`)); return; }
+        m = s.match(/^([\w.\[\]]+)\s*([+\-*/%])=\s*(.+)$/);
+        if (m) { assignTo(m[1], evaluateExpression(`(${m[1]}) ${m[2]} (${m[3]})`)); return; }
+        m = s.match(/^([\w.\[\]]+)\s*=\s*(.+)$/);
+        if (m) assignTo(m[1], evaluateExpression(m[2]));
+      };
+      /** Jump into a user function: push its frame, bind the arguments, remember where to come back to. */
+      const callFunction = (funcName: string, argsStr: string, targetVar?: string): boolean => {
+        let funcLine = lines.findIndex(l => functionNameOf(l) === funcName);
+        if (funcLine === -1) funcLine = lines.findIndex((l, j) => l.includes(`${funcName}(`) && !l.includes(';') && j !== currentLine);
+        if (funcLine === -1) return false;
+        const params = splitTopLevel(lines[funcLine].match(/\((.*)\)/)?.[1] ?? '').filter(p => p && p !== 'void');
+        const argVals = splitTopLevel(argsStr).map(a => {
+          const v = /^\w+$/.test(a) ? findVar(a) : null;
+          // Arrays are passed by their contents so the function can read a[i].
+          return v && v.type === 'array' ? { value: v.value, array: true } : { value: evaluateExpression(a), array: false };
+        });
+        logMessage(targetVar ? `CALL: Evaluating '${funcName}' and assigning to '${targetVar}'.` : `CALL: Transferring control to '${funcName}'. Pushing frame.`);
+        setReturnStack(prev => [...prev, { line: currentLine, swallowed, targetVar, funcLine }]);
+        pushFrame(funcName);
+        setStack(prev => {
+          const next = [...prev], frame = next[next.length - 1];
+          params.forEach((p, idx) => {
+            const last = p.trim().split(/\s+/).pop() || '';
+            const isArrayParam = /\[\s*\w*\s*\]$/.test(last) || Boolean(argVals[idx]?.array);
+            const isPointerParam = !isArrayParam && (last.startsWith('*') || p.includes('*'));
+            const cleanName = last.replace(/\*/g, '').replace(/\[.*\]$/, '').trim();
+            frame.variables.push({
+              id: Math.random().toString(), name: cleanName || `param_${idx}`,
+              type: isArrayParam ? 'array' : isPointerParam ? 'pointer' : 'value',
+              value: argVals[idx]?.value || '0', address: `0x${(parseInt(frame.id, 16) - (idx + 1) * 4).toString(16).toUpperCase()}`,
+              size: isArrayParam || isPointerParam ? 8 : 4
+            });
+          });
+          return next;
+        });
+        setCurrentLine(funcLine + 1);
+        return true;
+      };
+
+      // `} else ...` reached by normal flow means the branch above already ran: skip the whole else chain.
+      // (When the `if` above was false, the previous step jumped here on purpose and set pendingElseIf.)
+      const elseMatch = line.match(/^\}?\s*else\b(.*)$/);
+      if (elseMatch) {
+        if (pendingElseIf === currentLine) {
+          setPendingElseIf(null);
+          line = elseMatch[1].trim();
+        } else {
+          let at = currentLine, end = -1;
+          for (let guard = 0; guard < 100; guard++) {
+            const elseCol = codeOf(lines[at]).search(/\belse\b/);
+            const close = matchClose(lines, at, Math.max(elseCol, 0));
+            if (!close) break;
+            end = close.line;
+            if (/^else\b/.test(codeOf(lines[close.line]).slice(close.col + 1).trim())) { at = close.line; continue; }
+            let k = close.line + 1;
+            while (k < lines.length && !codeOf(lines[k]).trim()) k++;
+            if (k < lines.length && /^else\b/.test(codeOf(lines[k]).trim())) { at = k; continue; }
+            break;
+          }
+          if (end !== -1) { setCurrentLine(end + 1); logMessage(`ELSE: An earlier branch ran, so this one is skipped.`); return; }
+        }
+      }
+
       const activeLoop = loopStack[loopStack.length - 1];
       if (line === '}' && activeLoop && currentLine === activeLoop.bodyEndLine) {
-         setCurrentLine(activeLoop.startLine); 
-         logMessage(`${activeLoop.type.toUpperCase()}: Loop body end reached. Jumping to condition: (${activeLoop.condition})`); 
+         if (activeLoop.type === 'for' && activeLoop.increment) execSimple(activeLoop.increment);
+         setCurrentLine(activeLoop.startLine);
+         logMessage(`${activeLoop.type.toUpperCase()}: Loop body end reached.${activeLoop.type === 'for' && activeLoop.increment ? ` Ran ${activeLoop.increment}.` : ''} Jumping to condition: (${activeLoop.condition})`);
          return;
       }
 
+      // A `}` that closes an if / else / loop block (not a function) just moves on.
+      const closingHeader = line === '}' ? headerLineOf(lines, findOpener(lines, currentLine)) : -1;
+      if (line === '}' && closingHeader === -1) { setCurrentLine(prev => prev + swallowed); return; }
+      const closesMain = closingHeader !== -1 && functionNameOf(lines[closingHeader]) === 'main';
+
       if (line === '}' || line.startsWith('return')) {
-         if (returnStack.length > 0) {
+         if (returnStack.length > 0 && !closesMain) {
             const last = returnStack[returnStack.length - 1];
+            // Leaving the function also leaves any loop that was running inside it.
+            if (last.funcLine !== undefined) {
+              const fEnd = matchClose(lines, last.funcLine);
+              setLoopStack(prev => prev.filter(l => !(l.startLine > last.funcLine! && (!fEnd || l.startLine < fEnd.line))));
+            }
             
             if (line.startsWith('return')) {
               const resMatch = line.match(/return\s+(.*)/);
@@ -544,9 +748,9 @@ export function useCompiler(initialCode: string) {
             
             setReturnStack(prev => prev.slice(0, -1)); popFrame(); setCurrentLine(last.line + last.swallowed);
             logMessage(`RETURN: Popping stack frame. Returning to line ${last.line + last.swallowed + 1}.`); return;
-         } else if (line === '}') { 
-            // Only terminate main if we are at the very end of code OR this is specifically the last closing brace
-            const isEndOfMain = currentLine >= lines.length - 1 || !lines.slice(currentLine + 1).some(l => l.trim().length > 0 && !l.trim().startsWith('//'));
+         } else if (line === '}' || (line.startsWith('return') && returnStack.length === 0)) {
+            // main's closing brace, or a `return` in main, ends the program.
+            const isEndOfMain = closesMain || line.startsWith('return');
             if (isEndOfMain) {
               setFinished(true);
               setCurrentLine(lines.length);
@@ -571,7 +775,31 @@ export function useCompiler(initialCode: string) {
       }
 
       // FLOW CONTROL: WHILE, IF, FOR (Moved for precedence)
-      const flowMatch = line.match(/^(if|while|for)/);
+      // FOR: `for (init; condition; increment) {` - init runs once, the condition is checked before
+      // every pass, and the increment runs at the end of each pass (see the loop-end handling above).
+      if (/^for\s*\(/.test(line)) {
+        const header = statement.match(/^for\s*\((.*)\)\s*\{?\s*$/);
+        const [init = '', cond = '', update = ''] = header ? splitTopLevel(header[1], ';') : [];
+        const condition = cond.trim() || '1';
+        const close = matchClose(lines, currentLine);
+        if (!loopStack.find(l => l.startLine === currentLine)) {
+          execSimple(init);
+          setLoopStack(prev => [...prev, { type: 'for', startLine: currentLine, condition, increment: update.trim(), bodyEndLine: close ? close.line : -1 }]);
+          logMessage(`FOR: Start${init.trim() ? ` (${init.trim()})` : ''}. Next: check ${condition}.`);
+          return;
+        }
+        if (truthy(evaluateExpression(condition))) {
+          setCurrentLine(currentLine + swallowed);
+          logMessage(`FOR: ${condition} is TRUE. Running the loop body.`);
+          return;
+        }
+        setLoopStack(prev => prev.filter(l => l.startLine !== currentLine));
+        setCurrentLine(close ? close.line + 1 : currentLine + swallowed);
+        logMessage(`FOR: Condition FALSE. Terminating loop sequence.`);
+        return;
+      }
+
+      const flowMatch = line.match(/^(if|while)/);
       if (flowMatch) {
         const type = flowMatch[0];
         const condMatch = line.match(/\((.*)\)/);
@@ -584,15 +812,31 @@ export function useCompiler(initialCode: string) {
 
           if (type === 'if') {
              if (!isTruthy) {
-                let depth = 0, skipTo = -1;
-                for (let j = currentLine; j < lines.length; j++) {
-                   depth += (lines[j].match(/\{/g) || []).length;
-                   depth -= (lines[j].match(/\}/g) || []).length;
-                   if (depth === 0 && j !== currentLine && lines[j].includes('}')) { skipTo = j; break; }
+                const close = codeOf(lines[currentLine]).includes('{') ? matchClose(lines, currentLine) : null;
+                if (close) {
+                  // Jump past the block; if an `else` / `else if` follows, go there instead.
+                  const rest = codeOf(lines[close.line]).slice(close.col + 1).trim();
+                  let target = close.line + 1, elseIf: number | null = null, toElse = false;
+                  if (/^else\s+if\b/.test(rest)) { target = close.line; elseIf = close.line; }
+                  else if (/^else\b/.test(rest)) { target = close.line + 1; toElse = true; }
+                  else {
+                    let k = close.line + 1;
+                    while (k < lines.length && !codeOf(lines[k]).trim()) k++;
+                    const nt = k < lines.length ? codeOf(lines[k]).trim() : '';
+                    if (/^else\s+if\b/.test(nt)) { target = k; elseIf = k; }
+                    else if (/^else\b/.test(nt)) { target = k + 1; toElse = true; }
+                  }
+                  setPendingElseIf(elseIf);
+                  setCurrentLine(target);
+                  logMessage(`IF: Condition FALSE. ${elseIf !== null ? 'Checking the else if.' : toElse ? 'Running the else block.' : 'Skipping block.'}`);
+                  return;
                 }
-                if (skipTo !== -1) { setCurrentLine(skipTo + 1); logMessage(`IF: Condition FALSE. Skipping block.`); return; }
+                // One-line body without braces: skip the next statement.
+                setCurrentLine(currentLine + swallowed + (/\)\s*$/.test(statement) ? 1 : 0));
+                logMessage(`IF: Condition FALSE. Skipping block.`);
+                return;
              }
-          } else if (type === 'while' || type === 'for') {
+          } else if (type === 'while') {
              if (isTruthy) {
                 if (!loopStack.find(l => l.startLine === currentLine)) {
                    let depth = 0, bodyEnd = -1;
@@ -643,32 +887,8 @@ export function useCompiler(initialCode: string) {
       const callMatch = line.match(/^(\w+)\s*\((.*)\)$/);
       if (callMatch && !line.match(/^(if|for|while|printf|scanf|malloc|free|return)/)) {
         const funcName = callMatch[1], argsStr = callMatch[2];
-        let funcLine = -1;
-        for (let j = 0; j < lines.length; j++) { if (lines[j].includes(`${funcName}(`) && !lines[j].includes(';') && j !== currentLine) { funcLine = j; break; } }
-        if (funcLine !== -1) {
-           logMessage(`CALL: Transferring control to '${funcName}'. Pushing frame.`);
-           setReturnStack(prev => [...prev, { line: currentLine, swallowed }]); pushFrame(funcName);
-           const paramsMatch = lines[funcLine].match(/\((.*)\)/);
-           if (paramsMatch) {
-              const params = paramsMatch[1].split(',').map(p => p.trim().split(/\s+/).pop());
-              const argVals = argsStr.split(',').map(a => evaluateExpression(a.trim()));
-              setStack(prev => {
-                const next = [...prev], frame = next[next.length - 1];
-                params.forEach((p, idx) => {
-                  if (p) {
-                    const isPointerParam = p.startsWith('*'), cleanName = p.replace('*', '').trim();
-                    frame.variables.push({
-                      id: Math.random().toString(), name: cleanName || `param_${idx}`, type: isPointerParam ? 'pointer' : 'value',
-                      value: argVals[idx] || '0', address: `0x${(parseInt(frame.id, 16) - (idx + 1) * 4).toString(16).toUpperCase()}`,
-                      size: isPointerParam ? 8 : 4
-                    });
-                  }
-                });
-                return next;
-              });
-           }
-           setCurrentLine(funcLine + 1); return;
-        } else { setErrors(prev => [...prev, { line: currentLine, message: `Undefined function: ${funcName}` }]); setIsAutoStepping(false); return; }
+        if (callFunction(funcName, argsStr)) return;
+        setErrors(prev => [...prev, { line: currentLine, message: `Undefined function: ${funcName}` }]); setIsAutoStepping(false); return;
       }
 
       if (line.match(/^(?!(?:while|if|for|else|switch|return))\w+\s*\(/)) {
@@ -695,18 +915,24 @@ export function useCompiler(initialCode: string) {
 
             const evaluatedArgs = args.map(a => evaluateExpression(a));
             
-            let output = format.replace(/%d|%u|%p|%f|%s/g, (m) => {
+            let output = format.replace(/%%|%(?:\.(\d+))?(?:ll|l|h)?([diufcspx])/g, (m, prec, conv) => {
+              if (m === '%%') return '%';
               const val = evaluatedArgs.shift();
               if (val === undefined) return m;
-              
+
               const valStr = String(val);
-              if (m === '%f') {
+              if (conv === 'f') {
                 const num = parseFloat(valStr);
-                return isNaN(num) ? '0.000000' : num.toFixed(6);
+                const digits = prec !== undefined ? Number(prec) : 6;
+                return isNaN(num) ? (0).toFixed(digits) : num.toFixed(digits);
               }
-              if ((m === '%d' || m === '%u') && valStr.startsWith('0x')) {
+              if (conv === 'c') {
+                return /^-?\d+$/.test(valStr) ? String.fromCharCode(Number(valStr)) : valStr.replace(/^'(.*)'$/, '$1');
+              }
+              if ((conv === 'd' || conv === 'i' || conv === 'u') && valStr.startsWith('0x')) {
                 return parseInt(valStr, 16).toString();
               }
+              if (conv === 'x' && /^-?\d+$/.test(valStr)) return Number(valStr).toString(16);
               return valStr;
             });
             logMessage(`STDOUT: ${output.replace(/\\n/g, '')}`, 'output');
@@ -766,13 +992,34 @@ export function useCompiler(initialCode: string) {
         if (typeMatch) {
           const type = typeMatch[1], rest = typeMatch[2].replace(/;$/, '').trim();
           // A brace initializer like `{1, 2}` contains commas, so don't split declarations that have one.
-          (rest.includes('{') ? [rest] : rest.split(',')).forEach(part => {
-             const vMatch = part.trim().match(/^(\**\w+)(?:\[(\d+)\])?(?:\s*=\s*(.*))?$/);
+          let jumped = false;
+          (rest.includes('{') ? [rest] : splitTopLevel(rest)).forEach(part => {
+             if (jumped) return;
+             const vMatch = part.trim().match(/^(\**\w+)(?:\[(\w*)\])?(?:\s*=\s*(.*))?$/);
              if (vMatch) {
                 const nameRest = vMatch[1], arrSize = vMatch[2], initial = vMatch[3];
                 const isPointer = nameRest.includes('*');
                 const name = nameRest.replace(/\*/g, '').trim();
-                
+
+                // `int total = sum(a, 4);` - declare the variable, then run the function and store its result.
+                const callInit = initial && !isPointer && arrSize === undefined ? initial.trim().match(/^(\w+)\s*\((.*)\)$/) : null;
+                if (callInit && !/^(malloc|calloc|sizeof|printf|scanf)$/.test(callInit[1]) && lines.some(l => functionNameOf(l) === callInit[1])) {
+                  updateOrAddVariable(name, '0', type.startsWith('struct') ? 'struct' : 'value');
+                  jumped = callFunction(callInit[1], callInit[2], name);
+                  return;
+                }
+
+                // Arrays: `int a[4];`, `int a[] = {5, 2, 9, 1};`, `int a[4] = {1, 2};`
+                if (arrSize !== undefined) {
+                  const listMatch = initial ? initial.trim().match(/^\{(.*)\}$/) : null;
+                  const vals = listMatch ? splitTopLevel(listMatch[1]).map(v => evaluateExpression(v)) : [];
+                  let size = arrSize === '' ? vals.length : parseInt(arrSize);
+                  if (!Number.isFinite(size)) size = parseInt(evaluateExpression(arrSize));
+                  if (!Number.isFinite(size) || size < 0) size = vals.length;
+                  updateOrAddVariable(name, arrayValue(Array.from({ length: size }, (_, k) => vals[k] ?? '0')), 'array');
+                  return;
+                }
+
                 let initialValue = '0';
                 const mallocInit = initial ? initial.trim().match(/^(?:\([^)]*\)\s*)?malloc\s*\((.*)\)$/) : null;
                 const structInit = initial && type.startsWith('struct') && !isPointer ? initial.trim().match(/^\{(.*)\}$/) : null;
@@ -806,6 +1053,9 @@ export function useCompiler(initialCode: string) {
                     .filter(f => !f.type.startsWith('struct'))
                     .map((f, idx) => `.${f.name}: ${values[idx] !== undefined ? evaluateExpression(values[idx]) : '0'}`);
                   initialValue = '{' + parts2.join(', ') + '}';
+                } else if (initial && /^'(\\.|[^\\'])'$/.test(initial.trim())) {
+                  // Keep a character literal quoted ('A'), so it stays a character when it is read back.
+                  initialValue = initial.trim();
                 } else if (initial) {
                   initialValue = evaluateExpression(initial);
                 } else if (type.startsWith('struct')) {
@@ -827,16 +1077,14 @@ export function useCompiler(initialCode: string) {
                   initialValue = getFlattenedInit(structName);
                 }
 
-                if (arrSize) {
-                   initialValue = '{';
-                   const size = parseInt(arrSize);
-                   for (let k = 0; k < size; k++) initialValue += `[${k}]: 0${k < size - 1 ? ', ' : ''}`;
-                   initialValue += '}';
-                   updateOrAddVariable(name, initialValue, 'array');
-                } else updateOrAddVariable(name, initialValue, isPointer ? 'pointer' : (type.startsWith('struct') ? 'struct' : 'value'));
+                updateOrAddVariable(name, initialValue, isPointer ? 'pointer' : (type.startsWith('struct') ? 'struct' : 'value'));
              }
           });
+          if (jumped) return;
         }
+      } else if (/^(\+\+|--)\s*[\w.\[\]]+$|^[\w.\[\]]+\s*(\+\+|--)$|^[\w.\[\]]+\s*[+\-*/%]=/.test(line)) {
+        // x++;  ++x;  x--;  x += 2;  a[i] *= 3;
+        execSimple(line);
       } else if (line.match(/^[\w.\[\]*& \->]+\s*=/)) {
         const parts = line.split('=');
         const varName = parts[0].trim();
@@ -844,39 +1092,12 @@ export function useCompiler(initialCode: string) {
         
         // Check if RHS is a function call: area = calculateAreaOfCircle(radius)
         const funcCallMatch = rhs.match(/^(\w+)\s*\((.*)\)$/);
-        if (funcCallMatch && !rhs.match(/^(malloc|free|scanf|printf)/)) {
-           const funcName = funcCallMatch[1], argsStr = funcCallMatch[2];
-           let funcLine = -1;
-           for (let j = 0; j < lines.length; j++) { if (lines[j].includes(`${funcName}(`) && !lines[j].includes(';') && j !== currentLine) { funcLine = j; break; } }
-           
-           if (funcLine !== -1) {
-              logMessage(`CALL: Evaluating '${funcName}' and assigning to '${varName}'.`);
-              setReturnStack(prev => [...prev, { line: currentLine, swallowed, targetVar: varName }]); pushFrame(funcName);
-              const paramsMatch = lines[funcLine].match(/\((.*)\)/);
-              if (paramsMatch) {
-                 const params = paramsMatch[1].split(',').map(p => p.trim().split(/\s+/).pop());
-                 const argVals = argsStr.split(',').map(a => evaluateExpression(a.trim()));
-                 setStack(prev => {
-                   const next = [...prev], frame = next[next.length - 1];
-                   params.forEach((p, idx) => {
-                     if (p) {
-                       const isPointerParam = p.startsWith('*'), cleanName = p.replace('*', '').trim();
-                       frame.variables.push({
-                         id: Math.random().toString(), name: cleanName || `param_${idx}`, type: isPointerParam ? 'pointer' : 'value',
-                         value: argVals[idx] || '0', address: `0x${(parseInt(frame.id, 16) - (idx + 1) * 4).toString(16).toUpperCase()}`,
-                         size: isPointerParam ? 8 : 4
-                       });
-                     }
-                   });
-                   return next;
-                 });
-              }
-              setCurrentLine(funcLine + 1); return;
-           }
+        if (funcCallMatch && !rhs.match(/^(malloc|calloc|free|scanf|printf|sizeof)\b/)) {
+           if (callFunction(funcCallMatch[1], funcCallMatch[2], varName)) return;
         }
-        
+
         const value = evaluateExpression(rhs);
-        updateOrAddVariable(varName, value);
+        assignTo(varName, value);
       }
       setCurrentLine(prev => prev + swallowed);
     } catch (e) {
@@ -887,8 +1108,8 @@ export function useCompiler(initialCode: string) {
 
   // ---- time travel -------------------------------------------------------
   const takeSnapshot = useCallback((): Snapshot => JSON.parse(JSON.stringify({
-    stack, heap, globals, currentLine, history, loopStack, structDefs, returnStack, swallowedLines, errors, finished
-  })), [stack, heap, globals, currentLine, history, loopStack, structDefs, returnStack, swallowedLines, errors, finished]);
+    stack, heap, globals, currentLine, history, loopStack, structDefs, returnStack, swallowedLines, errors, finished, pendingElseIf
+  })), [stack, heap, globals, currentLine, history, loopStack, structDefs, returnStack, swallowedLines, errors, finished, pendingElseIf]);
 
   const restoreSnapshot = useCallback((s: Snapshot) => {
     const c: Snapshot = JSON.parse(JSON.stringify(s));
@@ -903,6 +1124,7 @@ export function useCompiler(initialCode: string) {
     setSwallowedLines(c.swallowedLines);
     setErrors(c.errors);
     setFinished(c.finished);
+    setPendingElseIf(c.pendingElseIf ?? null);
     setIsAutoStepping(false);
     setIsAwaitingInput(false);
     setInputTarget(null);
