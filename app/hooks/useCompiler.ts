@@ -1085,7 +1085,8 @@ export function useCompiler(initialCode: string) {
       } else if (/^(\+\+|--)\s*[\w.\[\]]+$|^[\w.\[\]]+\s*(\+\+|--)$|^[\w.\[\]]+\s*[+\-*/%]=/.test(line)) {
         // x++;  ++x;  x--;  x += 2;  a[i] *= 3;
         execSimple(line);
-      } else if (line.match(/^[\w.\[\]*& \->]+\s*=/)) {
+      } else if (line.match(/^[\w.\[\]*& \->+/%]+\s*=/)) {
+        // `+`, `/` and `%` are allowed so index expressions like a[i + n] = x work.
         const parts = line.split('=');
         const varName = parts[0].trim();
         const rhs = parts.slice(1).join('=').trim();
